@@ -8,6 +8,7 @@ import os
 import shlex
 import subprocess
 import sys
+import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -167,6 +168,27 @@ def run_shell(command: str, cwd: Path) -> None:
         abort(f"Command failed: {command}")
 
 
+def ensure_command(command: str) -> None:
+    if shutil.which(command) is None:
+        abort(f"Command not found: {command}")
+
+
+def select_from_peco(options: List[str], prompt: str) -> str | None:
+    if not options:
+        return None
+    input_data = "\n".join(options) + "\n"
+    result = subprocess.run(
+        ["peco", "--prompt", prompt],
+        input=input_data,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    selection = result.stdout.strip()
+    return selection if selection else None
+
+
 def ensure_git_repo(path: Path) -> None:
     code, _ = run_capture(["git", "rev-parse", "--git-dir"], cwd=path)
     if code != 0:
@@ -297,6 +319,46 @@ def format_bool(value: bool | None) -> str:
     return "yes" if value else "no"
 
 
+def is_subpath(path: Path, base: Path) -> bool:
+    try:
+        path.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
+def confirm(prompt: str) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input(prompt).strip().lower()
+    except EOFError:
+        return False
+    return answer in ("y", "yes")
+
+
+def use_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def color_text(text: str, code: str) -> str:
+    if not use_color():
+        return text
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
+def status_label(value: bool | None) -> str:
+    if value is None:
+        return "-"
+    return "merged" if value else "not-merged"
+
+
+def color_status(value: bool | None, text: str) -> str:
+    if value is None:
+        return color_text(text, "33")  # yellow
+    return color_text(text, "32" if value else "31")  # green/red
+
+
 def load_repos(config_path: Path) -> List[Dict[str, Any]]:
     if not config_path.is_file():
         abort(f"Config not found: {config_path}")
@@ -327,9 +389,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     list_parser = sub.add_parser("list", help="List worktrees")
     list_parser.add_argument("repo", nargs="?", help="Repo name (optional)")
-
-    status_parser = sub.add_parser("status", help="Alias for list")
-    status_parser.add_argument("repo", nargs="?", help="Repo name (optional)")
+    list_parser.add_argument("--no-filter", action="store_true", help="Show all worktrees")
 
     create_parser = sub.add_parser("create", help="Create worktree")
     create_parser.add_argument("repo", help="Repo name")
@@ -337,15 +397,19 @@ def build_parser() -> argparse.ArgumentParser:
     create_parser.add_argument("--path", help="Override worktree path")
 
     remove_parser = sub.add_parser("remove", help="Remove worktree")
-    remove_parser.add_argument("repo", help="Repo name")
-    remove_parser.add_argument("target", help="Branch or path")
+    remove_parser.add_argument("repo", nargs="?", help="Repo name")
+    remove_parser.add_argument("target", nargs="?", help="Branch or path")
     remove_parser.add_argument("--path", help="Override worktree path")
     remove_parser.add_argument("--force", action="store_true", help="Force remove worktree")
+    remove_parser.add_argument("--interactive", action="store_true", help="Pick repo and worktree with peco")
 
     init_parser = sub.add_parser("init", help="Run init commands for a worktree")
     init_parser.add_argument("repo", help="Repo name")
     init_parser.add_argument("target", help="Branch or path")
     init_parser.add_argument("--path", help="Override worktree path")
+
+    cd_parser = sub.add_parser("cd", help="Select a worktree path with ghq + peco")
+    cd_parser.add_argument("repo", nargs="?", help="Repo name or path (optional)")
 
     return parser
 
@@ -357,7 +421,7 @@ def main() -> None:
     repos = load_repos(CONFIG_PATH)
     config_dir = CONFIG_PATH.parent
 
-    if args.command in ("list", "status"):
+    if args.command == "list":
         targets = repos
         if args.repo:
             repo = find_repo(repos, args.repo)
@@ -365,33 +429,115 @@ def main() -> None:
                 abort(f"Repo not found: {args.repo}")
             targets = [repo]
 
+        worktree_rows: List[Tuple[str, str, str, bool | None]] = []
         for raw_repo in targets:
             repo = normalize_repo(raw_repo, config_dir)
             if repo.get("path") is None:
                 abort("Repo path missing")
+            if repo.get("worktree_base") is None:
+                abort("worktree_base missing in config")
             ensure_git_repo(repo["path"])
 
             base_name = repo.get("merge_base") or repo.get("base") or default_base_name(repo["path"])
             base_ref = resolve_ref(repo["path"], base_name)
 
-            print(f"repo={repo.get('name')} base={base_name}")
-            if base_ref is None:
-                print("base_ref=not-found")
-
-            worktrees = list_worktrees(repo["path"])
-            path_width = max((len(wt["path"]) for wt in worktrees), default=0)
-            branch_width = max(
-                (len(wt.get("branch") or "(detached)") for wt in worktrees),
-                default=0,
-            )
-
-            for wt in worktrees:
+            for wt in list_worktrees(repo["path"]):
+                if not args.no_filter:
+                    if not is_subpath(Path(wt["path"]).resolve(), repo["worktree_base"]):
+                        continue
                 merged = merged_status(repo["path"], base_ref, wt.get("branch"))
                 branch = wt.get("branch") or "(detached)"
-                path_value = wt["path"].ljust(path_width)
-                branch_value = branch.ljust(branch_width)
-                print(f"path={path_value} branch={branch_value} merged={format_bool(merged)}")
-            print("")
+                worktree_rows.append((repo.get("name") or "-", wt["path"], branch, merged))
+
+        if not worktree_rows:
+            return
+
+        repo_width = max((len(repo_name) for repo_name, _, _, _ in worktree_rows), default=0)
+        path_width = max((len(path) for _, path, _, _ in worktree_rows), default=0)
+        branch_width = max((len(branch) for _, _, branch, _ in worktree_rows), default=0)
+        status_width = max((len(status_label(merged)) for _, _, _, merged in worktree_rows), default=0)
+        repo_width = max(repo_width, len("Repo"))
+        path_width = max(path_width, len("Worktree"))
+        branch_width = max(branch_width, len("Branch"))
+        status_width = max(status_width, len("Merged"))
+
+        header_repo = "Repo".ljust(repo_width)
+        header_path = "Worktree".ljust(path_width)
+        header_branch = "Branch".ljust(branch_width)
+        header_status = "Merged".ljust(status_width)
+        print(f"{header_repo} {header_path} {header_branch} {header_status}")
+
+        for repo_name, path, branch, merged in worktree_rows:
+            status = status_label(merged)
+            repo_value = repo_name.ljust(repo_width)
+            path_value = path.ljust(path_width)
+            branch_value = branch.ljust(branch_width)
+            status_value = status.ljust(status_width)
+
+            repo_out = color_text(repo_value, "35")  # magenta
+            path_out = color_text(path_value, "36")  # cyan
+            branch_out = color_text(branch_value, "32")  # green
+            status_out = color_status(merged, status_value)
+            print(f"{repo_out} {path_out} {branch_out} {status_out}")
+        return
+
+    if args.command == "cd":
+        ensure_command("ghq")
+        ensure_command("peco")
+
+        normalized_repos = [normalize_repo(r, config_dir) for r in repos]
+
+        repo_path: Path | None = None
+        worktree_base: Path | None = None
+        if args.repo:
+            repo = find_repo(normalized_repos, args.repo)
+            if repo:
+                repo_path = repo.get("path")
+                worktree_base = repo.get("worktree_base")
+            else:
+                abort(f"Repo not found in config: {args.repo}")
+
+        if repo_path is None:
+            code, out = run_capture(["ghq", "list", "-p"], cwd=config_dir)
+            if code != 0:
+                abort(f"Failed to list repos via ghq: {out}")
+            ghq_paths = [Path(line.strip()).expanduser().resolve() for line in out.splitlines() if line.strip()]
+            repo_map = {Path(r["path"]).resolve(): r for r in normalized_repos if r.get("path")}
+            repo_candidates = [str(path) for path in ghq_paths if path in repo_map]
+            if not repo_candidates:
+                abort("No configured repos found via ghq")
+            selection = select_from_peco(repo_candidates, "repo> ")
+            if not selection:
+                sys.exit(1)
+            repo_path = Path(selection).expanduser().resolve()
+            matched_repo = repo_map.get(repo_path)
+            if not matched_repo:
+                abort("Selected repo not found in config")
+            worktree_base = matched_repo.get("worktree_base")
+
+        if repo_path is None:
+            abort("Repo path missing")
+        ensure_git_repo(repo_path)
+        if worktree_base is None:
+            abort("worktree_base missing in config")
+
+        worktrees = list_worktrees(repo_path)
+        filtered_worktrees = [
+            wt
+            for wt in worktrees
+            if is_subpath(Path(wt["path"]).resolve(), worktree_base)
+        ]
+        if not filtered_worktrees:
+            abort("No worktrees found")
+        options = []
+        for wt in filtered_worktrees:
+            branch = wt.get("branch") or "(detached)"
+            options.append(f"{wt['path']}\t{branch}")
+        selection = select_from_peco(options, "worktree> ")
+        if not selection:
+            sys.exit(1)
+        selected_path = selection.split("\t", 1)[0]
+        print(selected_path)
         return
 
     if args.command == "create":
@@ -430,21 +576,82 @@ def main() -> None:
         return
 
     if args.command == "remove":
-        repo = find_repo(repos, args.repo)
-        if not repo:
-            abort(f"Repo not found: {args.repo}")
-        repo = normalize_repo(repo, config_dir)
-        if repo.get("path") is None:
-            abort("Repo path missing")
-        ensure_git_repo(repo["path"])
+        normalized_repos = [normalize_repo(r, config_dir) for r in repos]
+        repo: Dict[str, Any] | None = None
+        if args.repo:
+            repo = find_repo(normalized_repos, args.repo)
+            if not repo:
+                abort(f"Repo not found: {args.repo}")
 
-        worktrees = list_worktrees(repo["path"])
-        target = pick_worktree(worktrees, args.target, args.path)
-        if not target:
-            abort(f"Worktree not found for: {args.target}")
+        if args.interactive or not repo or not args.target:
+            ensure_command("ghq")
+            ensure_command("peco")
+
+            if repo is None:
+                code, out = run_capture(["ghq", "list", "-p"], cwd=config_dir)
+                if code != 0:
+                    abort(f"Failed to list repos via ghq: {out}")
+                ghq_paths = [Path(line.strip()).expanduser().resolve() for line in out.splitlines() if line.strip()]
+                repo_map = {Path(r["path"]).resolve(): r for r in normalized_repos if r.get("path")}
+                repo_candidates = [str(path) for path in ghq_paths if path in repo_map]
+                if not repo_candidates:
+                    abort("No configured repos found via ghq")
+                selection = select_from_peco(repo_candidates, "repo> ")
+                if not selection:
+                    sys.exit(1)
+                repo = repo_map.get(Path(selection).expanduser().resolve())
+                if not repo:
+                    abort("Selected repo not found in config")
+
+            if repo.get("path") is None:
+                abort("Repo path missing")
+            if repo.get("worktree_base") is None:
+                abort("worktree_base missing in config")
+            ensure_git_repo(repo["path"])
+
+            worktrees = list_worktrees(repo["path"])
+            filtered_worktrees = [
+                wt
+                for wt in worktrees
+                if is_subpath(Path(wt["path"]).resolve(), repo["worktree_base"])
+                and Path(wt["path"]).resolve() != Path(repo["path"]).resolve()
+            ]
+            if not filtered_worktrees:
+                abort("No worktrees found")
+
+            options = []
+            for wt in filtered_worktrees:
+                branch = wt.get("branch") or "(detached)"
+                options.append(f"{wt['path']}\t{branch}")
+            selection = select_from_peco(options, "worktree> ")
+            if not selection:
+                sys.exit(1)
+            selected_path = selection.split("\t", 1)[0]
+            target = pick_worktree(worktrees, selected_path, None)
+            if not target:
+                abort("Worktree not found for selection")
+        else:
+            if repo.get("path") is None:
+                abort("Repo path missing")
+            ensure_git_repo(repo["path"])
+
+            worktrees = list_worktrees(repo["path"])
+            target = pick_worktree(worktrees, args.target, args.path)
+            if not target:
+                abort(f"Worktree not found for: {args.target}")
 
         if Path(target["path"]).resolve() == repo["path"].resolve():
             abort("Refusing to remove the main worktree")
+
+        base_name = repo.get("merge_base") or repo.get("base") or default_base_name(repo["path"])
+        base_ref = resolve_ref(repo["path"], base_name)
+        if base_ref is None:
+            abort(f"Base ref not found: {base_name}")
+        merged = merged_status(repo["path"], base_ref, target.get("branch"))
+        if merged is False:
+            branch_name = target.get("branch") or "(detached)"
+            if not confirm(f"Not merged into {base_name}: {branch_name}. Remove? [y/N]: "):
+                abort("Aborted")
 
         remove_args = ["git", "worktree", "remove"]
         if args.force:

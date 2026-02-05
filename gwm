@@ -2,4 +2,37 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+_gwm_is_sourced() {
+  if [[ -n "${ZSH_EVAL_CONTEXT-}" ]]; then
+    case "$ZSH_EVAL_CONTEXT" in *:file) return 0 ;; esac
+  fi
+  if [[ -n "${BASH_SOURCE[0]-}" && "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+_gwm_exit_or_return() {
+  local code="${1:-0}"
+  if _gwm_is_sourced; then
+    return "$code"
+  fi
+  exit "$code"
+}
+
+if [[ "${1-}" == "cd" ]]; then
+  shift
+  target="$("$SCRIPT_DIR/git-worktree-manager" cd "$@")"
+  if [[ -z "${target}" ]]; then
+    _gwm_exit_or_return 1
+  fi
+  if _gwm_is_sourced; then
+    cd "$target"
+    _gwm_exit_or_return $?
+  fi
+  echo "$target"
+  exit 0
+fi
+
 exec "$SCRIPT_DIR/git-worktree-manager" "$@"
