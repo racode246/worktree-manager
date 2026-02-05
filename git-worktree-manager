@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""Git worktree manager driven by a YAML config."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = SCRIPT_DIR / "worktrees.yml"
+
+
+def abort(message: str, code: int = 1) -> None:
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def parse_scalar(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and ((value[0] == value[-1] == '"') or (value[0] == value[-1] == "'")):
+        return value[1:-1]
+    return value
+
+
+def load_simple_yaml(path: Path) -> Dict[str, Any]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+
+    def next_nonempty(idx: int) -> Tuple[int, str] | None:
+        for j in range(idx + 1, len(lines)):
+            raw = lines[j]
+            stripped = raw.split("#", 1)[0].rstrip("\n")
+            if not stripped.strip():
+                continue
+            indent = len(stripped) - len(stripped.lstrip(" "))
+            text = stripped.lstrip(" ")
+            return indent, text
+        return None
+
+    root: Dict[str, Any] = {}
+    stack: List[Tuple[int, Any]] = [(-1, root)]
+
+    for i, raw in enumerate(lines, start=1):
+        stripped = raw.split("#", 1)[0].rstrip("\n")
+        if not stripped.strip():
+            continue
+        if "\t" in stripped:
+            abort(f"YAML error: tabs are not supported ({path}:{i})")
+
+        indent = len(stripped) - len(stripped.lstrip(" "))
+        text = stripped.lstrip(" ")
+
+        while indent <= stack[-1][0] and len(stack) > 1:
+            stack.pop()
+        container = stack[-1][1]
+
+        if text.startswith("- "):
+            if not isinstance(container, list):
+                abort(f"YAML error: list item without list ({path}:{i})")
+            value_text = text[2:].strip()
+            if value_text == "":
+                lookahead = next_nonempty(i - 1)
+                if lookahead:
+                    next_indent, next_text = lookahead
+                    if next_indent > indent and next_text.startswith("- "):
+                        new_obj: Any = []
+                    else:
+                        new_obj = {}
+                else:
+                    new_obj = {}
+                container.append(new_obj)
+                stack.append((indent, new_obj))
+                continue
+
+            # Inline mapping in list item: "- key: value"
+            if ": " in value_text or value_text.endswith(":"):
+                key, value_part = value_text.split(":", 1)
+                key = key.strip()
+                value_part = value_part.strip()
+                new_map: Dict[str, Any] = {}
+                if value_part == "":
+                    lookahead = next_nonempty(i - 1)
+                    if lookahead:
+                        next_indent, next_text = lookahead
+                        if next_indent > indent and next_text.startswith("- "):
+                            new_value: Any = []
+                        else:
+                            new_value = {}
+                    else:
+                        new_value = {}
+                    new_map[key] = new_value
+                    container.append(new_map)
+                    # Map at list level, then nested value at key column (indent + 2)
+                    stack.append((indent, new_map))
+                    stack.append((indent + 2, new_value))
+                else:
+                    new_map[key] = parse_scalar(value_part)
+                    container.append(new_map)
+                    stack.append((indent, new_map))
+                continue
+
+            container.append(parse_scalar(value_text))
+            continue
+
+        if ":" not in text:
+            abort(f"YAML error: expected ':' ({path}:{i})")
+
+        key, value_text = text.split(":", 1)
+        key = key.strip()
+        value_text = value_text.strip()
+
+        if not isinstance(container, dict):
+            abort(f"YAML error: mapping entry inside list ({path}:{i})")
+
+        if value_text == "":
+            lookahead = next_nonempty(i - 1)
+            if lookahead:
+                next_indent, next_text = lookahead
+                if next_indent > indent and next_text.startswith("- "):
+                    new_obj: Any = []
+                else:
+                    new_obj = {}
+            else:
+                new_obj = {}
+            container[key] = new_obj
+            stack.append((indent, new_obj))
+        else:
+            container[key] = parse_scalar(value_text)
+
+    return root
+
+
+def run_capture(args: List[str], cwd: Path) -> Tuple[int, str]:
+    result = subprocess.run(
+        args,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return result.returncode, result.stdout
+
+
+def run_checked(args: List[str], cwd: Path) -> None:
+    print("+ " + " ".join(shlex.quote(a) for a in args))
+    result = subprocess.run(args, cwd=str(cwd))
+    if result.returncode != 0:
+        abort(f"Command failed: {' '.join(args)}")
+
+
+def run_shell(command: str, cwd: Path) -> None:
+    print(f"+ {command}")
+    shell = os.environ.get("GWM_SHELL") or os.environ.get("SHELL") or "/bin/bash"
+    shell_name = Path(shell).name
+    if shell_name == "zsh":
+        args = [shell, "-l", "-i", "-c", command]
+    elif shell_name == "bash":
+        args = [shell, "-l", "-c", command]
+    else:
+        args = ["/bin/bash", "-l", "-c", command]
+    result = subprocess.run(args, cwd=str(cwd))
+    if result.returncode != 0:
+        abort(f"Command failed: {command}")
+
+
+def ensure_git_repo(path: Path) -> None:
+    code, _ = run_capture(["git", "rev-parse", "--git-dir"], cwd=path)
+    if code != 0:
+        abort(f"Not a git repo: {path}")
+
+
+def sanitize_branch(branch: str) -> str:
+    return "-".join(branch.strip().split()).replace("/", "-")
+
+
+def parse_worktrees(porcelain: str) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    current: Dict[str, Any] | None = None
+    for line in porcelain.splitlines():
+        line = line.strip()
+        if line.startswith("worktree "):
+            if current:
+                items.append(current)
+            current = {"path": line.split(" ", 1)[1]}
+        elif line.startswith("branch "):
+            assert current is not None
+            current["branch"] = line.split(" ", 1)[1].replace("refs/heads/", "")
+        elif line.startswith("HEAD "):
+            assert current is not None
+            current["head"] = line.split(" ", 1)[1]
+        elif line == "detached":
+            assert current is not None
+            current["detached"] = True
+    if current:
+        items.append(current)
+    return items
+
+
+def list_worktrees(repo_path: Path) -> List[Dict[str, Any]]:
+    code, out = run_capture(["git", "worktree", "list", "--porcelain"], cwd=repo_path)
+    if code != 0:
+        abort(f"Failed to list worktrees: {out}")
+    return parse_worktrees(out)
+
+
+def resolve_ref(repo_path: Path, name: str | None) -> str | None:
+    if not name:
+        return None
+    candidates: List[str] = [name]
+    if "/" not in name:
+        candidates.append(f"origin/{name}")
+    for ref in candidates:
+        code, _ = run_capture(["git", "rev-parse", "--verify", "--quiet", ref], cwd=repo_path)
+        if code == 0:
+            return ref
+    return None
+
+
+def default_base_name(repo_path: Path) -> str:
+    code, out = run_capture(["git", "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd=repo_path)
+    if code == 0:
+        return out.strip().replace("refs/remotes/origin/", "")
+    code, out = run_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_path)
+    if code == 0:
+        return out.strip()
+    return "main"
+
+
+def merged_status(repo_path: Path, base_ref: str | None, branch: str | None) -> bool | None:
+    if not base_ref or not branch:
+        return None
+    code, _ = run_capture(["git", "merge-base", "--is-ancestor", branch, base_ref], cwd=repo_path)
+    return code == 0
+
+
+def init_commands(repo: Dict[str, Any]) -> List[str]:
+    init = repo.get("init")
+    if init is None:
+        return []
+    if isinstance(init, str):
+        return [init]
+    if isinstance(init, list):
+        return [str(cmd) for cmd in init]
+    abort("Invalid config: init must be a string or list of strings")
+
+
+def expand_path(path_value: str | None, base_dir: Path) -> Path | None:
+    if path_value is None:
+        return None
+    p = Path(path_value)
+    if p.is_absolute():
+        return p.expanduser().resolve()
+    return (base_dir / p).expanduser().resolve()
+
+
+def normalize_repo(repo: Dict[str, Any], base_dir: Path) -> Dict[str, Any]:
+    repo = dict(repo)
+    repo.setdefault("name", repo.get("path"))
+    repo["path"] = expand_path(repo.get("path"), base_dir)
+    repo["worktree_base"] = expand_path(repo.get("worktree_base"), base_dir)
+    return repo
+
+
+def find_repo(repos: List[Dict[str, Any]], name: str) -> Dict[str, Any] | None:
+    for repo in repos:
+        if repo.get("name") == name or repo.get("path") == name:
+            return repo
+    return None
+
+
+def pick_worktree(worktrees: List[Dict[str, Any]], target: str, override_path: str | None) -> Dict[str, Any] | None:
+    if override_path:
+        target_path = Path(override_path).expanduser().resolve()
+        for wt in worktrees:
+            if Path(wt["path"]).resolve() == target_path:
+                return wt
+    try:
+        target_path = Path(target).expanduser().resolve()
+        for wt in worktrees:
+            if Path(wt["path"]).resolve() == target_path:
+                return wt
+    except Exception:
+        pass
+    for wt in worktrees:
+        if wt.get("branch") == target:
+            return wt
+    return None
+
+
+def format_bool(value: bool | None) -> str:
+    if value is None:
+        return "-"
+    return "yes" if value else "no"
+
+
+def load_repos(config_path: Path) -> List[Dict[str, Any]]:
+    if not config_path.is_file():
+        abort(f"Config not found: {config_path}")
+    config = load_simple_yaml(config_path)
+    if not isinstance(config, dict):
+        abort("Invalid config: expected a YAML map")
+
+    repos = config.get("repos") or config.get("repositories")
+    if repos is None:
+        if all(isinstance(v, dict) and "path" in v for v in config.values()):
+            repos = [dict(v, name=str(k)) for k, v in config.items()]
+    if not isinstance(repos, list):
+        abort("Invalid config: missing repos list")
+    return repos
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="git-worktree-manager",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Git worktree manager driven by worktrees.yml\n\n"
+            f"Config: {CONFIG_PATH}"
+        ),
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    list_parser = sub.add_parser("list", help="List worktrees")
+    list_parser.add_argument("repo", nargs="?", help="Repo name (optional)")
+
+    status_parser = sub.add_parser("status", help="Alias for list")
+    status_parser.add_argument("repo", nargs="?", help="Repo name (optional)")
+
+    create_parser = sub.add_parser("create", help="Create worktree")
+    create_parser.add_argument("repo", help="Repo name")
+    create_parser.add_argument("branch", help="Branch name")
+    create_parser.add_argument("--path", help="Override worktree path")
+
+    remove_parser = sub.add_parser("remove", help="Remove worktree")
+    remove_parser.add_argument("repo", help="Repo name")
+    remove_parser.add_argument("target", help="Branch or path")
+    remove_parser.add_argument("--path", help="Override worktree path")
+    remove_parser.add_argument("--force", action="store_true", help="Force remove worktree")
+
+    init_parser = sub.add_parser("init", help="Run init commands for a worktree")
+    init_parser.add_argument("repo", help="Repo name")
+    init_parser.add_argument("target", help="Branch or path")
+    init_parser.add_argument("--path", help="Override worktree path")
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    repos = load_repos(CONFIG_PATH)
+    config_dir = CONFIG_PATH.parent
+
+    if args.command in ("list", "status"):
+        targets = repos
+        if args.repo:
+            repo = find_repo(repos, args.repo)
+            if not repo:
+                abort(f"Repo not found: {args.repo}")
+            targets = [repo]
+
+        for raw_repo in targets:
+            repo = normalize_repo(raw_repo, config_dir)
+            if repo.get("path") is None:
+                abort("Repo path missing")
+            ensure_git_repo(repo["path"])
+
+            base_name = repo.get("merge_base") or repo.get("base") or default_base_name(repo["path"])
+            base_ref = resolve_ref(repo["path"], base_name)
+
+            print(f"repo={repo.get('name')} base={base_name}")
+            if base_ref is None:
+                print("base_ref=not-found")
+
+            for wt in list_worktrees(repo["path"]):
+                merged = merged_status(repo["path"], base_ref, wt.get("branch"))
+                branch = wt.get("branch") or "(detached)"
+                print(f"path={wt['path']} branch={branch} merged={format_bool(merged)}")
+            print("")
+        return
+
+    if args.command == "create":
+        repo = find_repo(repos, args.repo)
+        if not repo:
+            abort(f"Repo not found: {args.repo}")
+        repo = normalize_repo(repo, config_dir)
+        if repo.get("path") is None:
+            abort("Repo path missing")
+        if repo.get("worktree_base") is None:
+            abort("worktree_base missing in config")
+        ensure_git_repo(repo["path"])
+
+        base_name = repo.get("merge_base") or repo.get("base") or default_base_name(repo["path"])
+        start_point_name = repo.get("start_point") or base_name
+        start_ref = resolve_ref(repo["path"], start_point_name)
+        if start_ref is None:
+            abort(f"Start point not found: {start_point_name}")
+
+        worktree_path = Path(args.path) if args.path else repo["worktree_base"] / sanitize_branch(args.branch)
+        worktree_path = worktree_path.expanduser().resolve()
+        if worktree_path.exists():
+            abort(f"Worktree path already exists: {worktree_path}")
+
+        worktree_path.parent.mkdir(parents=True, exist_ok=True)
+        run_checked(["git", "worktree", "add", "-b", args.branch, str(worktree_path), start_ref], cwd=repo["path"])
+
+        cmds = init_commands(repo)
+        if not cmds:
+            print("init: no commands")
+        else:
+            for cmd in cmds:
+                run_shell(cmd, cwd=worktree_path)
+
+        print(f"created={worktree_path}")
+        return
+
+    if args.command == "remove":
+        repo = find_repo(repos, args.repo)
+        if not repo:
+            abort(f"Repo not found: {args.repo}")
+        repo = normalize_repo(repo, config_dir)
+        if repo.get("path") is None:
+            abort("Repo path missing")
+        ensure_git_repo(repo["path"])
+
+        worktrees = list_worktrees(repo["path"])
+        target = pick_worktree(worktrees, args.target, args.path)
+        if not target:
+            abort(f"Worktree not found for: {args.target}")
+
+        if Path(target["path"]).resolve() == repo["path"].resolve():
+            abort("Refusing to remove the main worktree")
+
+        remove_args = ["git", "worktree", "remove"]
+        if args.force:
+            remove_args.append("--force")
+        remove_args.append(target["path"])
+        run_checked(remove_args, cwd=repo["path"])
+
+        if target.get("branch"):
+            used_elsewhere = any(
+                wt.get("branch") == target.get("branch") and wt.get("path") != target.get("path")
+                for wt in worktrees
+            )
+            if not used_elsewhere:
+                delete_args = ["git", "branch", "-D", target["branch"]]
+                run_checked(delete_args, cwd=repo["path"])
+            else:
+                print(f"skip_branch_delete={target['branch']}")
+
+        print(f"removed={target['path']}")
+        return
+
+    if args.command == "init":
+        repo = find_repo(repos, args.repo)
+        if not repo:
+            abort(f"Repo not found: {args.repo}")
+        repo = normalize_repo(repo, config_dir)
+        if repo.get("path") is None:
+            abort("Repo path missing")
+        ensure_git_repo(repo["path"])
+
+        worktrees = list_worktrees(repo["path"])
+        target = pick_worktree(worktrees, args.target, args.path)
+        if not target:
+            abort(f"Worktree not found for: {args.target}")
+
+        cmds = init_commands(repo)
+        if not cmds:
+            print("init: no commands")
+            return
+
+        for cmd in cmds:
+            run_shell(cmd, cwd=Path(target["path"]))
+        print(f"init_done={target['path']}")
+        return
+
+    abort("Unknown command")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+# Git worktree manager config
+# Required fields per repo: name, path, worktree_base
+# Optional fields: init, merge_base, start_point
+
+repos:
+  - name: sample-repo
+    path: /path/to/your/repo
+    worktree_base: /path/to/your/worktrees
+    # Optional: commands to run after creating a new worktree
+    init:
+      - npm install
+    # merge_base is used to check merged status
+    merge_base: main
+    # start_point is used when creating a new branch/worktree
+    start_point: main
