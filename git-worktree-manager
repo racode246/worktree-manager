@@ -378,10 +378,19 @@ def main() -> None:
             if base_ref is None:
                 print("base_ref=not-found")
 
-            for wt in list_worktrees(repo["path"]):
+            worktrees = list_worktrees(repo["path"])
+            path_width = max((len(wt["path"]) for wt in worktrees), default=0)
+            branch_width = max(
+                (len(wt.get("branch") or "(detached)") for wt in worktrees),
+                default=0,
+            )
+
+            for wt in worktrees:
                 merged = merged_status(repo["path"], base_ref, wt.get("branch"))
                 branch = wt.get("branch") or "(detached)"
-                print(f"path={wt['path']} branch={branch} merged={format_bool(merged)}")
+                path_value = wt["path"].ljust(path_width)
+                branch_value = branch.ljust(branch_width)
+                print(f"path={path_value} branch={branch_value} merged={format_bool(merged)}")
             print("")
         return
 
